@@ -1,0 +1,72 @@
+
+#include "halo.h"
+
+/* GPIO Direction Register */
+#define GPIO_DIR       0x100C0000
+
+/* LED Register Addresses */
+#define RED_LED        0x10080004
+#define YELLOW_LED     0x10080008
+#define GREEN_LED      0x10080010
+
+/* 3 Second Delay */
+void delay_3sec(void)
+{
+    delay_us(3000000);
+}
+
+/* Turn ON all three LEDs */
+void all_leds_on(void)
+{
+    WRITE_REGISTER(RED_LED, 1);
+    WRITE_REGISTER(YELLOW_LED, 1);
+    WRITE_REGISTER(GREEN_LED, 1);
+}
+
+/* Turn OFF all three LEDs */
+void all_leds_off(void)
+{
+    WRITE_REGISTER(RED_LED, 0);
+    WRITE_REGISTER(YELLOW_LED, 0);
+    WRITE_REGISTER(GREEN_LED, 0);
+}
+
+int fw_main(void)
+{
+    /* Configure GPIO as output */
+    WRITE_REGISTER(GPIO_DIR, 0x07);
+
+    /* Initially OFF */
+    all_leds_off();
+
+    while (1)
+    {
+        /* STEP 1: ALL LEDs ON */
+        all_leds_on();
+        delay_3sec();
+
+        /* STEP 2: ALL LEDs OFF */
+        all_leds_off();
+        delay_3sec();
+
+        /* STEP 3: RED LED ON */
+        WRITE_REGISTER(RED_LED, 1);
+        delay_3sec();
+
+        /* STEP 4: YELLOW LED ON */
+        all_leds_off();
+        WRITE_REGISTER(YELLOW_LED, 1);
+        delay_3sec();
+
+        /* STEP 5: GREEN LED ON */
+        all_leds_off();
+        WRITE_REGISTER(GREEN_LED, 1);
+        delay_3sec();
+
+        /* STEP 6: ALL LEDs OFF */
+        all_leds_off();
+        delay_3sec();
+    }
+
+    return 0;
+}

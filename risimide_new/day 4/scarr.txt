@@ -1,7 +1,6 @@
 #include "halo.h"
 
 /* Send formatted output to the firmware log. */
-#define printf sim_printf
 extern int sim_printf(const char* fmt, ...);
 
 void fw_main(void)

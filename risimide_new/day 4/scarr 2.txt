@@ -1,0 +1,91 @@
+#include "halo.h"
+
+#define printf sim_printf
+extern int sim_printf(const char* fmt, ...);
+
+/* GPIO Register Addresses */
+#define GPIO_DIR_REG 0x40000000
+#define GPIO_IN_REG 0x40000004
+#define GPIO_OUT_REG 0x40000008
+
+/* Output Bit Masks: Bit 0 = ENABLE, Bit 1 = DIR, Bit 2 = STEP */
+#define DIR_HOME_STEP_LOW 0x01 /* ENABLE=1, DIR=0 (HOME), STEP=0 */
+#define DIR_HOME_STEP_HIGH 0x05 /* ENABLE=1, DIR=0 (HOME), STEP=1 */
+#define DIR_END_STEP_LOW 0x03 /* ENABLE=1, DIR=1 (END), STEP=0 */
+#define DIR_END_STEP_HIGH 0x07 /* ENABLE=1, DIR=1 (END), STEP=1 */
+
+/* Input Bit Masks: Bit 3 = HOME, Bit 4 = END */
+#define HOME_SENSOR_MASK 0x08
+#define END_SENSOR_MASK 0x10
+
+/* Safety bound to prevent infinite loops if a sensor fails */
+#define MAX_STEPS 50
+
+void fw_main(void)
+{
+    int home_to_end_pulses = 0;
+    int safety_count = 0;
+
+    /* Configure GPIO 0-2 as outputs (0x07) and GPIO 3-4 as inputs */
+    WRITE_REGISTER(GPIO_DIR_REG, 0x07);
+
+    /* ---------------------------------------------------------
+     * STEP 1: Move from the initial position to the HOME limit
+     * --------------------------------------------------------- */
+    WRITE_REGISTER(GPIO_OUT_REG, DIR_HOME_STEP_LOW);
+    delay_us(20);
+
+    while (!(READ_REGISTER(GPIO_IN_REG) & HOME_SENSOR_MASK) && safety_count < MAX_STEPS)
+    {
+        /* Generate rising edge on STEP */
+        WRITE_REGISTER(GPIO_OUT_REG, DIR_HOME_STEP_HIGH);
+        delay_us(20);
+        WRITE_REGISTER(GPIO_OUT_REG, DIR_HOME_STEP_LOW);
+        delay_us(200);
+
+        safety_count++;
+    }
+
+    if (!(READ_REGISTER(GPIO_IN_REG) & HOME_SENSOR_MASK))
+    {
+        printf("<t:e> <m:fw> Error: Failed to reach HOME limit.\n");
+        while (1) { delay_us(10); }
+    }
+
+    /* ---------------------------------------------------------
+     * STEP 2: Move from HOME to END and count the step pulses
+     * --------------------------------------------------------- */
+    WRITE_REGISTER(GPIO_OUT_REG, DIR_END_STEP_LOW);
+    delay_us(20);
+    safety_count = 0;
+
+    while (!(READ_REGISTER(GPIO_IN_REG) & END_SENSOR_MASK) && safety_count < MAX_STEPS)
+    {
+        /* Generate rising edge on STEP */
+        WRITE_REGISTER(GPIO_OUT_REG, DIR_END_STEP_HIGH);
+        delay_us(20);
+        WRITE_REGISTER(GPIO_OUT_REG, DIR_END_STEP_LOW);
+        delay_us(200);
+
+        home_to_end_pulses++;
+        safety_count++;
+    }
+
+    if (READ_REGISTER(GPIO_IN_REG) & END_SENSOR_MASK)
+    {
+        printf("<t:i> <m:fw> Step pulses from HOME to END: %d\n", home_to_end_pulses);
+    }
+    else
+    {
+        printf("<t:e> <m:fw> Error: Failed to reach END limit.\n");
+    }
+
+    /* Disable stepper driver when finished */
+    WRITE_REGISTER(GPIO_OUT_REG, 0x00);
+
+    /* Keep firmware running and allow simulation time to advance */
+    while (1)
+    {
+        delay_us(10);
+    }
+}

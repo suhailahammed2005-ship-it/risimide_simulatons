@@ -1,0 +1,822 @@
+#include "halo.h"
+#include <math.h>
+
+#define printf sim_printf
+extern int sim_printf(const char *fmt, ...);
+
+/* GPIO REGISTER ADDRESSES */
+
+#define GPIO0_DIR  0x40000000
+#define GPIO0_IN   0x40000004
+#define GPIO0_OUT  0x40000008
+
+#define GPIO1_DIR  0x40000400
+#define GPIO1_IN   0x40000404
+#define GPIO1_OUT  0x40000408
+
+
+/* X AXIS */
+
+#define X_ENABLE   (1 << 0)
+#define X_DIR      (1 << 1)
+#define X_STEP_PIN (1 << 2)
+
+
+/* Z AXIS */
+
+#define Z_ENABLE   (1 << 2)
+#define Z_DIR      (1 << 3)
+#define Z_STEP_PIN (1 << 4)
+
+
+/* LIMIT SWITCHES */
+
+#define X_HOME (1 << 3)
+#define X_END  (1 << 4)
+
+#define Z_HOME (1 << 5)
+#define Z_END  (1 << 6)
+
+
+/* PEN CONTROL
+   Assumption: GPIO0 bit 5 is connected
+   to a digital pen-lift actuator.
+*/
+
+#define PEN_PIN (1 << 5)
+
+#define PEN_UP_STATE   0
+#define PEN_DOWN_STATE 1
+
+
+/* DIRECTIONS */
+
+#define DIR_END  1
+#define DIR_HOME 0
+
+
+/* DRAWING PARAMETERS */
+
+#define CENTER_X 600
+#define CENTER_Z 500
+
+#define RADIUS 100
+
+#define POINTS 360
+#define MAX_STEPS 100000
+
+#define PI 3.14159265
+
+
+/* SMILEY PARAMETERS */
+
+#define EYE_OFFSET_X 35
+#define EYE_OFFSET_Z 30
+
+#define EYE_RADIUS 8
+
+#define MOUTH_WIDTH 45
+#define MOUTH_DEPTH 25
+
+
+/* GLOBAL VARIABLES */
+
+unsigned int out0 = 0;
+unsigned int out1 = 0;
+
+int x_position = 0;
+int z_position = 0;
+
+
+/* MOTOR DELAY */
+
+void delay_motor(void)
+{
+    volatile int i;
+
+    for (i = 0; i < 500; i++);
+}
+
+
+/* ROUNDING FUNCTION */
+
+int round_step(double value)
+{
+    if (value >= 0)
+        return (int)(value + 0.5);
+
+    return (int)(value - 0.5);
+}
+
+
+/* PEN UP */
+
+void pen_up(void)
+{
+    out0 &= ~PEN_PIN;
+
+    WRITE_REGISTER(GPIO0_OUT, out0);
+
+    delay_motor();
+}
+
+
+/* PEN DOWN */
+
+void pen_down(void)
+{
+    out0 |= PEN_PIN;
+
+    WRITE_REGISTER(GPIO0_OUT, out0);
+
+    delay_motor();
+}
+
+
+/* MOVE AXIS UNTIL LIMIT SWITCH */
+
+int move_until_limit(
+    unsigned int out_reg,
+    unsigned int in_reg,
+    unsigned int *out,
+    unsigned int dir_mask,
+    unsigned int step_mask,
+    unsigned int limit_mask,
+    int direction,
+    int *reached)
+{
+    int i;
+    int moved = 0;
+
+    *reached = 0;
+
+    if (direction == DIR_END)
+        *out |= dir_mask;
+    else
+        *out &= ~dir_mask;
+
+    WRITE_REGISTER(out_reg, *out);
+
+    for (i = 0; i < MAX_STEPS; i++)
+    {
+        if (READ_REGISTER(in_reg) & limit_mask)
+        {
+            *reached = 1;
+            break;
+        }
+
+        *out |= step_mask;
+
+        WRITE_REGISTER(out_reg, *out);
+
+        delay_motor();
+
+        *out &= ~step_mask;
+
+        WRITE_REGISTER(out_reg, *out);
+
+        delay_motor();
+
+        moved++;
+    }
+
+    return moved;
+}
+
+
+/* MOVE AXIS BY SPECIFIED STEPS */
+
+int move_axis_steps(
+    unsigned int out_reg,
+    unsigned int in_reg,
+    unsigned int *out,
+    unsigned int dir_mask,
+    unsigned int step_mask,
+    unsigned int limit_mask,
+    int direction,
+    int steps)
+{
+    int i;
+    int moved = 0;
+
+    if (direction == DIR_END)
+        *out |= dir_mask;
+    else
+        *out &= ~dir_mask;
+
+    WRITE_REGISTER(out_reg, *out);
+
+    for (i = 0; i < steps; i++)
+    {
+        if (READ_REGISTER(in_reg) & limit_mask)
+            break;
+
+        *out |= step_mask;
+
+        WRITE_REGISTER(out_reg, *out);
+
+        delay_motor();
+
+        *out &= ~step_mask;
+
+        WRITE_REGISTER(out_reg, *out);
+
+        delay_motor();
+
+        moved++;
+    }
+
+    return moved;
+}
+
+
+/* SIMULTANEOUS X AND Z MOVEMENT */
+
+int move_relative(int dx, int dz)
+{
+    int ax, az, total;
+
+    int xs, zs;
+
+    int x_dir, z_dir;
+
+    int x_sign, z_sign;
+
+    int i;
+
+    int x_done = 0;
+    int z_done = 0;
+
+    int x_acc = 0;
+    int z_acc = 0;
+
+    ax = (dx >= 0) ? dx : -dx;
+    az = (dz >= 0) ? dz : -dz;
+
+    x_sign = (dx >= 0) ? 1 : -1;
+    z_sign = (dz >= 0) ? 1 : -1;
+
+    x_dir = (dx >= 0) ? DIR_END : DIR_HOME;
+    z_dir = (dz >= 0) ? DIR_END : DIR_HOME;
+
+    total = (ax > az) ? ax : az;
+
+    if (total == 0)
+        return 1;
+
+
+    /* SET X DIRECTION */
+
+    if (x_dir == DIR_END)
+        out0 |= X_DIR;
+    else
+        out0 &= ~X_DIR;
+
+
+    /* SET Z DIRECTION */
+
+    if (z_dir == DIR_END)
+        out1 |= Z_DIR;
+    else
+        out1 &= ~Z_DIR;
+
+
+    WRITE_REGISTER(GPIO0_OUT, out0);
+    WRITE_REGISTER(GPIO1_OUT, out1);
+
+
+    for (i = 0; i < total; i++)
+    {
+        xs = 0;
+        zs = 0;
+
+        x_acc += ax;
+        z_acc += az;
+
+        if (x_acc >= total)
+        {
+            x_acc -= total;
+            xs = 1;
+        }
+
+        if (z_acc >= total)
+        {
+            z_acc -= total;
+            zs = 1;
+        }
+
+
+        /* CHECK X LIMIT */
+
+        if (xs)
+        {
+            unsigned int s = READ_REGISTER(GPIO0_IN);
+
+            if ((x_dir == DIR_HOME && (s & X_HOME)) ||
+                (x_dir == DIR_END && (s & X_END)))
+                break;
+        }
+
+
+        /* CHECK Z LIMIT */
+
+        if (zs)
+        {
+            unsigned int s = READ_REGISTER(GPIO1_IN);
+
+            if ((z_dir == DIR_HOME && (s & Z_HOME)) ||
+                (z_dir == DIR_END && (s & Z_END)))
+                break;
+        }
+
+
+        /* GENERATE X STEP */
+
+        if (xs)
+        {
+            out0 |= X_STEP_PIN;
+
+            WRITE_REGISTER(GPIO0_OUT, out0);
+        }
+
+
+        /* GENERATE Z STEP */
+
+        if (zs)
+        {
+            out1 |= Z_STEP_PIN;
+
+            WRITE_REGISTER(GPIO1_OUT, out1);
+        }
+
+
+        delay_motor();
+
+
+        /* COMPLETE X STEP */
+
+        if (xs)
+        {
+            out0 &= ~X_STEP_PIN;
+
+            WRITE_REGISTER(GPIO0_OUT, out0);
+
+            x_done++;
+        }
+
+
+        /* COMPLETE Z STEP */
+
+        if (zs)
+        {
+            out1 &= ~Z_STEP_PIN;
+
+            WRITE_REGISTER(GPIO1_OUT, out1);
+
+            z_done++;
+        }
+
+        delay_motor();
+    }
+
+
+    /* UPDATE ACTUAL POSITION */
+
+    x_position += x_sign * x_done;
+    z_position += z_sign * z_done;
+
+    return (x_done == ax && z_done == az);
+}
+
+
+/* DRAW CIRCLE */
+
+int draw_circle(int cx, int cz, int radius)
+{
+    int i;
+
+    int tx, tz;
+
+    double angle;
+
+    /* PEN UP BEFORE TRAVEL */
+
+    pen_up();
+
+
+    /* MOVE TO CIRCLE STARTING POINT */
+
+    tx = cx + radius;
+    tz = cz;
+
+    if (!move_relative(
+        tx - x_position,
+        tz - z_position))
+        return 0;
+
+
+    /* PEN DOWN TO DRAW */
+
+    pen_down();
+
+
+    for (i = 1; i <= POINTS; i++)
+    {
+        angle = (2.0 * PI * i) / POINTS;
+
+        tx = cx + round_step(radius * cos(angle));
+
+        tz = cz + round_step(radius * sin(angle));
+
+
+        if (!move_relative(
+            tx - x_position,
+            tz - z_position))
+        {
+            pen_up();
+            return 0;
+        }
+    }
+
+
+    /* PEN UP AFTER CIRCLE */
+
+    pen_up();
+
+    return 1;
+}
+
+
+/* DRAW SMILING MOUTH */
+
+int draw_smile(int cx, int cz)
+{
+    int i;
+
+    int tx, tz;
+
+    double x;
+
+
+    /* PEN UP BEFORE TRAVEL */
+
+    pen_up();
+
+
+    /* MOVE TO STARTING POINT */
+
+    tx = cx - MOUTH_WIDTH;
+
+    tz = cz - 20;
+
+    if (!move_relative(
+        tx - x_position,
+        tz - z_position))
+        return 0;
+
+
+    /* PEN DOWN */
+
+    pen_down();
+
+
+    /* DRAW CURVED MOUTH */
+
+    for (i = 0; i <= 100; i++)
+    {
+        x = -MOUTH_WIDTH +
+            (2.0 * MOUTH_WIDTH * i / 100.0);
+
+
+        tx = cx + round_step(x);
+
+
+        tz = cz - 20 -
+             round_step(
+                MOUTH_DEPTH *
+                (1.0 - (x * x /
+                (MOUTH_WIDTH * MOUTH_WIDTH)))
+             );
+
+
+        if (!move_relative(
+            tx - x_position,
+            tz - z_position))
+        {
+            pen_up();
+            return 0;
+        }
+    }
+
+
+    /* PEN UP AFTER SMILE */
+
+    pen_up();
+
+    return 1;
+}
+
+
+/* MAIN FIRMWARE */
+
+void fw_main(void)
+{
+    int x_travel;
+    int z_travel;
+
+    int x_reached;
+    int z_reached;
+
+
+    /* STEP 1: CONFIGURE GPIO */
+
+    printf("Configuring GPIO...\n");
+
+    WRITE_REGISTER(GPIO0_DIR, 0x27);
+
+    WRITE_REGISTER(GPIO1_DIR, 0x1C);
+
+
+    out0 = X_ENABLE;
+    out1 = Z_ENABLE;
+
+    WRITE_REGISTER(GPIO0_OUT, out0);
+    WRITE_REGISTER(GPIO1_OUT, out1);
+
+    delay_motor();
+
+
+    /* STEP 2: PEN UP */
+
+    printf("Pen UP...\n");
+
+    pen_up();
+
+
+    /* STEP 3: HOME X AXIS */
+
+    printf("Homing X axis...\n");
+
+    move_until_limit(
+        GPIO0_OUT,
+        GPIO0_IN,
+        &out0,
+        X_DIR,
+        X_STEP_PIN,
+        X_HOME,
+        DIR_HOME,
+        &x_reached
+    );
+
+    if (!x_reached)
+    {
+        printf("ERROR: X HOME not reached\n");
+
+        pen_up();
+
+        while (1)
+            delay_us(10);
+    }
+
+
+    /* STEP 4: HOME Z AXIS */
+
+    printf("Homing Z axis...\n");
+
+    move_until_limit(
+        GPIO1_OUT,
+        GPIO1_IN,
+        &out1,
+        Z_DIR,
+        Z_STEP_PIN,
+        Z_HOME,
+        DIR_HOME,
+        &z_reached
+    );
+
+    if (!z_reached)
+    {
+        printf("ERROR: Z HOME not reached\n");
+
+        pen_up();
+
+        while (1)
+            delay_us(10);
+    }
+
+
+    x_position = 0;
+    z_position = 0;
+
+
+    /* STEP 5: MEASURE X TRAVEL */
+
+    printf("Measuring X travel...\n");
+
+    x_travel = move_until_limit(
+        GPIO0_OUT,
+        GPIO0_IN,
+        &out0,
+        X_DIR,
+        X_STEP_PIN,
+        X_END,
+        DIR_END,
+        &x_reached
+    );
+
+    if (!x_reached || x_travel <= 0)
+    {
+        printf("ERROR: X END not reached\n");
+
+        pen_up();
+
+        while (1)
+            delay_us(10);
+    }
+
+
+    /* RETURN X TO HOME */
+
+    if (move_axis_steps(
+        GPIO0_OUT,
+        GPIO0_IN,
+        &out0,
+        X_DIR,
+        X_STEP_PIN,
+        X_HOME,
+        DIR_HOME,
+        x_travel) != x_travel)
+    {
+        printf("ERROR: X return failed\n");
+
+        pen_up();
+
+        while (1)
+            delay_us(10);
+    }
+
+
+    /* STEP 6: MEASURE Z TRAVEL */
+
+    printf("Measuring Z travel...\n");
+
+    z_travel = move_until_limit(
+        GPIO1_OUT,
+        GPIO1_IN,
+        &out1,
+        Z_DIR,
+        Z_STEP_PIN,
+        Z_END,
+        DIR_END,
+        &z_reached
+    );
+
+    if (!z_reached || z_travel <= 0)
+    {
+        printf("ERROR: Z END not reached\n");
+
+        pen_up();
+
+        while (1)
+            delay_us(10);
+    }
+
+
+    /* RETURN Z TO HOME */
+
+    if (move_axis_steps(
+        GPIO1_OUT,
+        GPIO1_IN,
+        &out1,
+        Z_DIR,
+        Z_STEP_PIN,
+        Z_HOME,
+        DIR_HOME,
+        z_travel) != z_travel)
+    {
+        printf("ERROR: Z return failed\n");
+
+        pen_up();
+
+        while (1)
+            delay_us(10);
+    }
+
+
+    x_position = 0;
+    z_position = 0;
+
+
+    printf("X travel = %d steps\n", x_travel);
+    printf("Z travel = %d steps\n", z_travel);
+
+
+    /* STEP 7: CHECK DRAWING BOUNDARIES */
+
+    if (CENTER_X - RADIUS <= 0 ||
+        CENTER_X + RADIUS >= x_travel ||
+        CENTER_Z - RADIUS <= 0 ||
+        CENTER_Z + RADIUS >= z_travel)
+    {
+        printf("ERROR: Face does not fit\n");
+
+        pen_up();
+
+        while (1)
+            delay_us(10);
+    }
+
+
+    /* STEP 8: DRAW OUTER FACE */
+
+    printf("Drawing outer face...\n");
+
+    if (!draw_circle(
+        CENTER_X,
+        CENTER_Z,
+        RADIUS))
+    {
+        printf("ERROR: Outer face failed\n");
+
+        pen_up();
+
+        while (1)
+            delay_us(10);
+    }
+
+
+    /* STEP 9: DRAW LEFT EYE */
+
+    printf("Drawing left eye...\n");
+
+    if (!draw_circle(
+        CENTER_X - EYE_OFFSET_X,
+        CENTER_Z + EYE_OFFSET_Z,
+        EYE_RADIUS))
+    {
+        printf("ERROR: Left eye failed\n");
+
+        pen_up();
+
+        while (1)
+            delay_us(10);
+    }
+
+
+    /* STEP 10: DRAW RIGHT EYE */
+
+    printf("Drawing right eye...\n");
+
+    if (!draw_circle(
+        CENTER_X + EYE_OFFSET_X,
+        CENTER_Z + EYE_OFFSET_Z,
+        EYE_RADIUS))
+    {
+        printf("ERROR: Right eye failed\n");
+
+        pen_up();
+
+        while (1)
+            delay_us(10);
+    }
+
+
+    /* STEP 11: DRAW SMILE */
+
+    printf("Drawing smiling mouth...\n");
+
+    if (!draw_smile(
+        CENTER_X,
+        CENTER_Z))
+    {
+        printf("ERROR: Smile failed\n");
+
+        pen_up();
+
+        while (1)
+            delay_us(10);
+    }
+
+
+    /* STEP 12: FINISH */
+
+    pen_up();
+
+    printf("\n");
+    printf("============================\n");
+    printf(" SMILEY FACE COMPLETED!\n");
+    printf("============================\n");
+
+    printf("Centre X = %d\n", CENTER_X);
+    printf("Centre Z = %d\n", CENTER_Z);
+
+    printf("Face radius = %d steps\n", RADIUS);
+
+    printf("Left eye completed\n");
+    printf("Right eye completed\n");
+    printf("Smiling mouth completed\n");
+
+
+    while (1)
+        delay_us(10);
+}

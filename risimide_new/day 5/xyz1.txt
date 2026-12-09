@@ -1,0 +1,85 @@
+#include "halo.h"
+
+#define printf sim_printf
+extern int sim_printf(const char *fmt, ...);
+
+#define GPIO0_DIR  0x40000000
+#define GPIO0_IN   0x40000004
+#define GPIO0_OUT  0x40000008
+
+#define GPIO1_DIR  0x40000400
+#define GPIO1_IN   0x40000404
+#define GPIO1_OUT  0x40000408
+
+#define X_ENABLE   (1 << 0)
+#define X_DIR      (1 << 1)
+#define X_STEP_PIN (1 << 2)
+
+#define Z_ENABLE   (1 << 2)
+#define Z_DIR      (1 << 3)
+#define Z_STEP_PIN (1 << 4)
+
+#define X_HOME (1 << 3)
+#define X_END  (1 << 4)
+#define Z_HOME (1 << 5)
+#define Z_END  (1 << 6)
+
+#define DIR_END  1
+#define DIR_HOME 0
+#define SENSOR_ACTIVE(v, m) (((v) & (m)) != 0)
+
+unsigned int out0 = 0, out1 = 0;
+
+void delay_motor(void) {
+    volatile int i;
+    for (i = 0; i < 500; i++);
+}
+
+int move_axis(unsigned int out_reg, unsigned int in_reg, unsigned int *out,
+              unsigned int dir_mask, unsigned int step_mask,
+              unsigned int home_mask, unsigned int end_mask,
+              int dir, int max_steps) {
+    int i, moved = 0;
+    if (dir == DIR_END) *out |= dir_mask;
+    else                *out &= ~dir_mask;
+    WRITE_REGISTER(out_reg, *out);
+
+    for (i = 0; i < max_steps; i++) {
+        unsigned int s = READ_REGISTER(in_reg);
+        if (dir == DIR_HOME && SENSOR_ACTIVE(s, home_mask)) break;
+        if (dir == DIR_END  && SENSOR_ACTIVE(s, end_mask))  break;
+
+        *out |= step_mask;
+        WRITE_REGISTER(out_reg, *out);
+        delay_motor();
+        *out &= ~step_mask;
+        WRITE_REGISTER(out_reg, *out);
+        delay_motor();
+        moved++;
+    }
+    return moved;
+}
+
+void fw_main(void) {
+    int x_steps, z_steps, area_100;
+
+    WRITE_REGISTER(GPIO0_DIR, 0x07);
+    WRITE_REGISTER(GPIO1_DIR, 0x1C);
+    out0 = X_ENABLE;
+    out1 = Z_ENABLE;
+    WRITE_REGISTER(GPIO0_OUT, out0);
+    WRITE_REGISTER(GPIO1_OUT, out1);
+
+    move_axis(GPIO0_OUT, GPIO0_IN, &out0, X_DIR, X_STEP_PIN, X_HOME, X_END, DIR_HOME, 100000);
+    move_axis(GPIO1_OUT, GPIO1_IN, &out1, Z_DIR, Z_STEP_PIN, Z_HOME, Z_END, DIR_HOME, 100000);
+
+    // 1. Bottom: (0, 0) -> (X_end, 0)
+    x_steps = move_axis(GPIO0_OUT, GPIO0_IN, &out0, X_DIR, X_STEP_PIN, X_HOME, X_END, DIR_END, 100000);
+    // 2. Right up: (X_end, 0) -> (X_end, Z_end)
+    z_steps = move_axis(GPIO1_OUT, GPIO1_IN, &out1, Z_DIR, Z_STEP_PIN, Z_HOME, Z_END, DIR_END, 100000);
+   
+    area_100 = (x_steps * z_steps) / 100;
+    printf("X = %d.%02d cm\n", x_steps / 100, x_steps % 100);
+    printf("Z = %d.%02d cm\n", z_steps / 100, z_steps % 100);
+    printf("Area = %d.%02d cm2\n", area_100 / 100, area_100 % 100);
+}
